@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/vahapogut/antigravity-add-model/actions/workflows/ci.yml"><img src="https://github.com/vahapogut/antigravity-add-model/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/Karlin-Z/antigravity-add-model/actions/workflows/ci.yml"><img src="https://github.com/Karlin-Z/antigravity-add-model/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="#安装指南"><img src="https://img.shields.io/badge/Node.js-22.13%2B-339933?logo=nodedotjs&logoColor=white" alt="Node.js 22.13 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563eb" alt="Apache License 2.0"></a>
 </p>
@@ -24,12 +24,22 @@
   <a href="#快速链接">快速链接</a> ·
   <a href="#界面截图">界面截图</a> ·
   <a href="#文档指南">文档指南</a> ·
-  <a href="https://github.com/vahapogut/antigravity-add-model/issues/new">提交问题 (Issue)</a>
+  <a href="https://github.com/Karlin-Z/antigravity-add-model/issues/new">提交问题 (Issue)</a>
 </p>
 
 ---
 
 在 Antigravity 内置模型的基础上，无缝添加外部 API 服务商与本地模型。你可以在设置（Settings）中完成配置，直接在对话模型选择器中切换模型，还可以按需通过网关（Gateway）路由请求，从而获得请求历史记录、备用服务商回退（Fallback）以及可视化浏览器控制台等功能。
+
+## 个人定制增强说明
+
+本仓库基于上游 [`vahapogut/antigravity-add-model`](https://github.com/vahapogut/antigravity-add-model)（Apache-2.0 协议）构建，包含以下个人定制增强：
+
+- **KV 缓存修复与真实 `cached_tokens` 采集**：按内容与工具调用指纹 + 序号精确回挂 `reasoning_content`，保证历史缓存前缀稳定；内存 24 小时 + SQLite `reasoning_cache` 持久化并定时按 72 小时裁剪；开启 `stream_options.include_usage` 解析落库真实缓存命中 Token。
+- **IDE `reasoningEffort` 透传与统一 `resolveEffort`**：将客户端所选思考档位（`none` 至 `max`）透传并接入 6 个网关适配器，支持对强制思考模型自动降级重试。
+- **网关并发与 SQLite 性能优化**：`requestStore` 改为 200ms / 50 条事务批写；`request_snapshots` 默认关闭（需设置 `AG_GATEWAY_SAVE_SNAPSHOTS=1` 开启）；移除 `structuredClone` 与整段正文 SSE 广播；启用 HTTP/2 连接池。
+- **工具并行度增强**：静态注入批处理约束，并在存在 `read_file` 时注入虚拟 `read_files` 展开，提升多工具并行调用比例。
+- **Antigravity `2.40.x`–`2.43.x` 兼容适配**：在 `scripts/runtime-patch.mjs` 扩展 `baseLsArgs` 白名单以兼容 `httpServerPort` 等新参数。
 
 > [!IMPORTANT]
 > **独立的 Electron 桌面端应用**请使用下方的增量安装程序。独立的**基于 VS Code 的 Antigravity IDE** 则使用专属的[设置适配器与本地 Web 管理器](docs/ide.md)。Windows 版 IDE **2.5.5** 的登录、原生模型选择及流式对话功能已通过本地 OpenAI 兼容服务商完成验证；详情请参阅[验证结果说明](docs/ide.md#validation-boundary)。自定义模型路由适用于本地会话，官方原有的 WSL 路由逻辑保持不变。安装前请先查阅[兼容性说明](docs/compatibility.md)。
@@ -41,7 +51,7 @@
 | [安装指南](#安装指南) | [可选网关与 Web 控制台](#可选网关与-web-控制台) | [故障排查与恢复](#更新诊断与恢复) |
 | [添加你的第一个模型](#添加你的第一个模型) | [从另一台设备连接](#从另一台设备连接) | [受支持的应用版本与目录结构](docs/compatibility.md) |
 | [服务商与模型目录](docs/providers.md) | [模型详细配置](docs/configuration.md) | [更新日志 (Changelog)](CHANGELOG.md) |
-| [开发与贡献](#开发与贡献) | [Google 账号池设置](docs/configuration.md#google-cloud-code-account-pools) | [浏览现有 Issue](https://github.com/vahapogut/antigravity-add-model/issues) |
+| [开发与贡献](#开发与贡献) | [Google 账号池设置](docs/configuration.md#google-cloud-code-account-pools) | [浏览现有 Issue](https://github.com/Karlin-Z/antigravity-add-model/issues) |
 | [Antigravity IDE 配置指南](docs/ide.md) | [基于源码的功能特性对比](docs/feature-parity.md) | [IDE 状态检查与还原](docs/ide.md#status-and-recovery) |
 
 ## 核心功能

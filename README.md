@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/vahapogut/antigravity-add-model/actions/workflows/ci.yml"><img src="https://github.com/vahapogut/antigravity-add-model/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/Karlin-Z/antigravity-add-model/actions/workflows/ci.yml"><img src="https://github.com/Karlin-Z/antigravity-add-model/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="#installation"><img src="https://img.shields.io/badge/Node.js-22.13%2B-339933?logo=nodedotjs&logoColor=white" alt="Node.js 22.13 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563eb" alt="Apache License 2.0"></a>
 </p>
@@ -24,12 +24,22 @@
   <a href="#quick-links">Quick links</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#documentation">Documentation</a> ·
-  <a href="https://github.com/vahapogut/antigravity-add-model/issues/new">Report an issue</a>
+  <a href="https://github.com/Karlin-Z/antigravity-add-model/issues/new">Report an issue</a>
 </p>
 
 ---
 
 Add external API providers and local models alongside Antigravity's built-in models. Configure them in Settings, switch models from the chat picker, and optionally route requests through a gateway with history, fallback providers, and a browser dashboard.
+
+## Custom Enhancements (Personal Build)
+
+This repository is a personal build based on [`vahapogut/antigravity-add-model`](https://github.com/vahapogut/antigravity-add-model) (Apache-2.0). Key enhancements over upstream include:
+
+- **KV cache fix & real `cached_tokens` telemetry** — fingerprint + ordinal anchored `reasoning_content` re-attachment to keep historical cache prefixes stable, 24h in-memory + SQLite `reasoning_cache` persistence with 72h pruning, and `stream_options.include_usage` parsing for real cached token counts.
+- **IDE `reasoningEffort` passthrough & unified `resolveEffort`** — forwards IDE-selected reasoning effort (`none` through `max`) across 6 gateway adapters, with automatic low-effort retry fallback for thinking-required models.
+- **Gateway concurrency & SQLite performance** — 200ms / 50-record transactional batching in `requestStore`, `request_snapshots` disabled by default (`AG_GATEWAY_SAVE_SNAPSHOTS=1` to opt in), removal of `structuredClone` and full-body SSE broadcasts, and HTTP/2 connection pooling.
+- **Tool parallelism enhancement** — static batching rules and virtual `read_files` expansion when `read_file` is present to encourage parallel tool calls.
+- **Antigravity `2.40.x`–`2.43.x` compatibility** — extended `baseLsArgs` spread whitelist (`httpServerPort`) in `scripts/runtime-patch.mjs`.
 
 > [!IMPORTANT]
 > The **standalone Electron desktop agent** uses the additive installer below. The separate **VS Code-based Antigravity IDE** uses its own [settings adapter and local web manager](docs/ide.md). Windows IDE **2.5.5** sign-in, native model selection and streamed chat were verified with a local OpenAI-compatible provider; see the [validation results](docs/ide.md#validation-boundary). Custom-model routing applies to local sessions; the vendor's WSL routing is preserved. Check [compatibility](docs/compatibility.md) before installing.
@@ -41,7 +51,7 @@ Add external API providers and local models alongside Antigravity's built-in mod
 | [Installation](#installation) | [Gateway and web dashboard](#optional-gateway-and-web-dashboard) | [Troubleshooting and recovery](#updates-diagnostics-and-recovery) |
 | [Add your first model](#add-your-first-model) | [Connect from another computer](#connect-from-another-computer) | [Supported app versions and layouts](docs/compatibility.md) |
 | [Providers and model catalogs](docs/providers.md) | [Model configuration](docs/configuration.md) | [Changelog](CHANGELOG.md) |
-| [Development and contributing](#development-and-contributing) | [Google account setup](docs/configuration.md#google-cloud-code-account-pools) | [Browse existing issues](https://github.com/vahapogut/antigravity-add-model/issues) |
+| [Development and contributing](#development-and-contributing) | [Google account setup](docs/configuration.md#google-cloud-code-account-pools) | [Browse existing issues](https://github.com/Karlin-Z/antigravity-add-model/issues) |
 | [Antigravity IDE setup](docs/ide.md) | [Source-based feature comparison](docs/feature-parity.md) | [IDE status and restore](docs/ide.md#status-and-recovery) |
 | [Cloudflare setup wizard](docs/workers-ai-setup.md) | [Fallback chains](docs/providers.md#fallback-chains-for-rate-limited-providers) | [Local proxy security](docs/compatibility.md#local-proxy-trust-boundary) |
 
