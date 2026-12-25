@@ -5,6 +5,36 @@ migrateUserData();
 fs.mkdirSync(USER_DB_DIR, { recursive: true, mode: 0o700 });
 const db: any = new DatabaseSync(USER_DB_PATH);
 db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+
+/** 预编译语句缓存：高频写入不再每轮 prepare，降低同步解析开销。 */
+const statements = new Map<string, any>();
+function stmt(sql: string): any {
+  let cached = statements.get(sql);
+  if (!cached) {
+    cached = db.prepare(sql);
+    statements.set(sql, cached);
+  }
+  return cached;
+}
+
+/** 单事务批量写入：把一轮 flush 的多次写合并为一次 fsync。 */
+export function runBatch(fn: () => void): void {
+  db.exec('BEGIN');
+  try {
+    fn();
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* 事务已结束 */ }
+    throw error;
+  }
+}
+
+/** 建表只做一次；测试里可能未显式调用 init()，写入前确保表存在。 */
+let ready = false;
+function ensureReady(): void {
+  if (!ready) init();
+}
+
 export function init(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -51,12 +81,25 @@ export function init(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
+
+    -- reasoning_content 定锚持久化：即使网关重启也能按 "指纹#序号" 精确回填，
+    -- 避免整个会话 reasoning 退化为 fallback 而同步失效上游前缀缓存。
+    CREATE TABLE IF NOT EXISTS reasoning_cache (
+      conv_id TEXT NOT NULL,
+      fp_key TEXT NOT NULL,
+      text TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (conv_id, fp_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_reasoning_cache_updated ON reasoning_cache(updated_at);
   `);
 
   // Migration: add failover_events column if missing
   try { db.exec("ALTER TABLE requests ADD COLUMN failover_events TEXT"); } catch { /* already exists */ }
   // Migration: add cached_tokens column if missing (上游实际命中的缓存 token 数)
   try { db.exec("ALTER TABLE requests ADD COLUMN cached_tokens INTEGER DEFAULT 0"); } catch { /* already exists */ }
+  ready = true;
 }
 
 export function insertRequest(r: {
@@ -67,19 +110,23 @@ export function insertRequest(r: {
   durationMs?: number; attempts?: number; cost?: number; failoverEvents?: string;
   cachedTokens?: number;
 }): void {
-  const stmt = db.prepare(`
+  const statement = stmt(`
     INSERT OR REPLACE INTO requests (id, session_id, timestamp, model, resolved_model, provider, direction, type, content, prompt_tokens, output_tokens, tool_calls, error, duration_ms, attempts, cost, failover_events, cached_tokens)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  stmt.run(r.id, r.sessionId || null, r.timestamp, r.model, r.resolvedModel, r.provider, r.direction, r.type, r.content, r.promptTokens || 0, r.outputTokens || 0, r.toolCalls || null, r.error || null, r.durationMs || null, r.attempts || 1, r.cost || 0, r.failoverEvents || null, r.cachedTokens || 0);
+  statement.run(r.id, r.sessionId || null, r.timestamp, r.model, r.resolvedModel, r.provider, r.direction, r.type, r.content, r.promptTokens || 0, r.outputTokens || 0, r.toolCalls || null, r.error || null, r.durationMs || null, r.attempts || 1, r.cost || 0, r.failoverEvents || null, r.cachedTokens || 0);
 }
 
 export function getAllRequests(limit = 500, offset = 0): any[] {
   return db.prepare('SELECT * FROM requests ORDER BY timestamp DESC LIMIT ? OFFSET ?').all(limit, offset);
 }
 
-export function saveRequestSnapshot(requestId: string, input: unknown): void {
-  db.prepare('INSERT OR REPLACE INTO request_snapshots (request_id, input_json) VALUES (?, ?)').run(requestId, JSON.stringify(input));
+/**
+ * 保存请求快照。接受已序列化的 JSON 字符串，避免入口处先 clone 再重复 stringify。
+ */
+export function saveRequestSnapshot(requestId: string, input: unknown | string): void {
+  const json = typeof input === 'string' ? input : JSON.stringify(input);
+  stmt('INSERT OR REPLACE INTO request_snapshots (request_id, input_json) VALUES (?, ?)').run(requestId, json);
 }
 
 export function getReplayRequest(requestId: string): { model: string; input: Record<string, unknown> } | null {
@@ -116,8 +163,11 @@ export function searchLogs(q: string, limit = 50, offset = 0): { rows: any[]; to
 }
 
 export function clearRequests(): void {
+  ensureReady();
   db.exec('DELETE FROM request_snapshots');
   db.exec('DELETE FROM requests');
+  // 清空历史时一并丢弃 reasoning 缓存，避免残留文本继续占用磁盘。
+  db.exec('DELETE FROM reasoning_cache');
 }
 
 export function getRequestDates(): { date: string; count: number }[] {
@@ -137,20 +187,68 @@ export function clearLogs(): void {
   db.exec('DELETE FROM logs');
 }
 
-export function upsertSession(id: string, data: { startedAt?: string; endedAt?: string; requestCount?: number }): void {
-  const existing = db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as any;
-  if (existing) {
-    const updates: string[] = [];
-    const params: any[] = [];
-    if (data.endedAt) { updates.push('ended_at = ?'); params.push(data.endedAt); }
-    if (data.requestCount !== undefined) { updates.push('request_count = ?'); params.push(data.requestCount); }
-    if (updates.length > 0) {
-      params.push(id);
-      db.prepare(`UPDATE sessions SET ${updates.join(', ')} WHERE id = ?`).run(...params);
-    }
-  } else {
-    db.prepare('INSERT OR IGNORE INTO sessions (id, started_at, ended_at, request_count) VALUES (?, ?, ?, ?)').run(id, data.startedAt || new Date().toISOString(), data.endedAt || null, data.requestCount || 0);
+export function upsertSession(
+  id: string,
+  data: { startedAt?: string; endedAt?: string; requestCount?: number; requestCountDelta?: number },
+): void {
+  // 绝对赋值（旧语义，保持兼容）与原子增量两条路径分开写，避免全表回读。
+  if (data.requestCount !== undefined) {
+    stmt(`
+      INSERT INTO sessions (id, started_at, ended_at, request_count) VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        ended_at = COALESCE(excluded.ended_at, ended_at),
+        request_count = excluded.request_count
+    `).run(id, data.startedAt || data.endedAt || new Date().toISOString(), data.endedAt || null, data.requestCount);
+    return;
   }
+  // 增量：sessions.id 是主键，ON CONFLICT 可用；性能是 O(1)。
+  stmt(`
+    INSERT INTO sessions (id, started_at, ended_at, request_count) VALUES (?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      ended_at = COALESCE(excluded.ended_at, ended_at),
+      request_count = request_count + excluded.request_count
+  `).run(
+    id,
+    data.startedAt || data.endedAt || new Date().toISOString(),
+    data.endedAt || null,
+    data.requestCountDelta ?? 0,
+  );
+}
+
+/** 会话涉及过的模型（去重），供 dashboard 用，不再全量 SELECT * 回读正文。 */
+export function getSessionModels(sessionId: string): string[] {
+  const rows = db
+    .prepare("SELECT DISTINCT model FROM requests WHERE session_id = ? AND model IS NOT NULL AND model != ''")
+    .all(sessionId) as any[];
+  return rows.map((row) => String(row.model));
+}
+
+// ---- reasoning_content 定锚持久化 ----
+
+/** 按会话懒加载已持久化的 reasoning，键为 `指纹#序号`。 */
+export function loadReasoningCache(convId: string): Map<string, string> {
+  ensureReady();
+  const map = new Map<string, string>();
+  for (const row of db.prepare('SELECT fp_key, text FROM reasoning_cache WHERE conv_id = ?').all(convId) as any[]) {
+    map.set(String(row.fp_key), String(row.text));
+  }
+  return map;
+}
+
+export function upsertReasoningCache(convId: string, fpKey: string, text: string, updatedAt = Date.now()): void {
+  ensureReady();
+  stmt('INSERT OR REPLACE INTO reasoning_cache (conv_id, fp_key, text, updated_at) VALUES (?, ?, ?, ?)').run(
+    convId,
+    fpKey,
+    text,
+    updatedAt,
+  );
+}
+
+/** 按保留期清理 reasoning 缓存（默认 72 小时，略长于内存 24h TTL）。 */
+export function pruneReasoningCache(maxAgeMs = 72 * 60 * 60 * 1000): void {
+  ensureReady();
+  db.prepare('DELETE FROM reasoning_cache WHERE updated_at < ?').run(Date.now() - maxAgeMs);
 }
 
 export function getSessionDates(): { date: string; count: number }[] {
@@ -173,9 +271,12 @@ export function getRequestsByTimeRange(startTime: string, endTime?: string): any
 }
 
 export function deleteSession(sessionId: string): void {
+  ensureReady();
   db.prepare('DELETE FROM request_snapshots WHERE request_id IN (SELECT id FROM requests WHERE session_id = ?)').run(sessionId);
   db.prepare('DELETE FROM requests WHERE session_id = ?').run(sessionId);
   db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+  // 会话被删掉后它的 reasoning 定锚记录就永久无用了。
+  db.prepare('DELETE FROM reasoning_cache WHERE conv_id = ?').run(sessionId);
 }
 
 export function getCostAggregation(period: 'day' | 'model' | 'provider', todayOnly?: boolean): any[] {
@@ -356,4 +457,7 @@ export function setModelFlag(model: string, pinned: boolean, note = ''): void {
 
 
 init();
-export function close(): void { db.close(); }
+export function close(): void {
+  statements.clear();
+  db.close();
+}

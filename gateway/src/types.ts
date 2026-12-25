@@ -50,6 +50,8 @@ export interface Schema {
 export interface GenerationConfig {
   /** Addon-to-gateway metadata for an already recognized IDE summary. */
   compactionReasoningEffort?: string;
+  /** IDE 模型编辑页选择的推理档位（仅网关别名透传，直连 Google 不会出现）。 */
+  reasoningEffort?: string;
   maxOutputTokens?: number;
   temperature?: number;
   topP?: number;

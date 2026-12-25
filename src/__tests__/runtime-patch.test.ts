@@ -136,6 +136,22 @@ describe('vendor runtime adapter', () => {
     expect(result.stdin).toBe('fixture-bridge-token');
   });
 
+  // 2.40.0 在 baseLsArgs 中新增可选的 --http_server_port 条件 spread。
+  it('accepts the 2.40.0 optional httpServerPort spread in baseLsArgs and preserves the flag', async () => {
+    const defaults240 = sharedLsDefaults.replace(
+      "    ...(opts.csrfToken !== undefined ? ['--csrf_token', opts.csrfToken] : []),",
+      "    ...(opts.httpServerPort !== undefined ? ['--http_server_port', String(opts.httpServerPort)] : []),\n    ...(opts.csrfToken !== undefined ? ['--csrf_token', opts.csrfToken] : []),",
+    );
+    const server240 = sharedLsServer.replace(
+      "httpsServerPort: port, appDataDir: 'vendor-data'",
+      "httpsServerPort: port, httpServerPort: 60124, appDataDir: 'vendor-data'",
+    );
+    const f = serverFixture(server240, defaults240);
+    const result = await f.exports.startLanguageServer(60123, 'fixture-csrf');
+    expect(result.args[result.args.indexOf('--http_server_port') + 1]).toBe('60124');
+    expect(result.args[result.args.indexOf('--inference_api_server_url') + 1]).toBe('http://localhost:61001');
+  });
+
   it('leaves shared vendor endpoints intact for WSL, including after a local launch', async () => {
     const f = serverFixture(sharedLsServer, sharedLsDefaults);
     await f.exports.startLanguageServer(60123, 'csrf');

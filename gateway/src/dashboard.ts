@@ -9,7 +9,7 @@ import { clearContextWindows, loadContextWindowsFromModels } from './context-win
 import { logger, logBus, getRecentLogs, clearLogBuffer, getLogStats } from './logger.js';
 import { poolFetch } from './http-pool.js';
 import { requestStore } from './request-store.js';
-import { reloadRouter, streamResponse } from './engine.js';
+import { reloadRouter, streamResponse, reasoningStore } from './engine.js';
 import * as db from './db.js';
 import { USER_ENV_PATH, USER_LOGS_DIR, dataFile } from './data-paths.js';
 import { readSettings, writeSettings, SettingsValidationError } from './settings.js';
@@ -630,6 +630,8 @@ export function createDashboardHandler(options: { replay?: (input: Record<string
 
     if (url.pathname === '/api/requests' && method === 'DELETE') {
       requestStore.clear();
+      // 历史被清空，内存里的 reasoning 定锛也不能留着。
+      reasoningStore.clear();
       jsonResp(res, { ok: true });
       return;
     }
@@ -659,7 +661,8 @@ export function createDashboardHandler(options: { replay?: (input: Record<string
     if (url.pathname === '/api/sessions' && method === 'GET') {
       const date = (url.searchParams.get('date') || '').trim();
       if (date) {
-        jsonResp(res, db.getSessionsForDate(date).map((s: any) => ({ file: s.id, date, startTime: s.started_at, endTime: s.ended_at, requestCount: s.request_count, duration: s.ended_at ? `${Math.max(0, Math.round((Date.parse(s.ended_at) - Date.parse(s.started_at)) / 1000))}s` : null, models: [...new Set(db.getSessionContent(s.id).map((r: any) => r.model))], sizeBytes: 0 })));
+        requestStore.flush();
+        jsonResp(res, db.getSessionsForDate(date).map((s: any) => ({ file: s.id, date, startTime: s.started_at, endTime: s.ended_at, requestCount: s.request_count, duration: s.ended_at ? `${Math.max(0, Math.round((Date.parse(s.ended_at) - Date.parse(s.started_at)) / 1000))}s` : null, models: db.getSessionModels(s.id), sizeBytes: 0 })));
       } else {
         jsonResp(res, db.getSessionDates());
       }
@@ -675,6 +678,7 @@ export function createDashboardHandler(options: { replay?: (input: Record<string
     if (url.pathname === '/api/sessions/content' && method === 'GET') {
       const file = (url.searchParams.get('file') || '').trim();
       if (!file) { jsonResp(res, { error: 'file param required' }, 400); return; }
+      requestStore.flush();
       const content = JSON.stringify(db.getSessionContent(file), null, 2);
       jsonResp(res, { file, content, truncated: false, sizeBytes: Buffer.byteLength(content) });
       return;
@@ -683,6 +687,7 @@ export function createDashboardHandler(options: { replay?: (input: Record<string
     if (url.pathname === '/api/sessions/requests' && method === 'GET') {
       const file = (url.searchParams.get('file') || '').trim();
       if (!file) { jsonResp(res, { error: 'file param required' }, 400); return; }
+      requestStore.flush();
       const requests = db.getSessionContent(file);
       jsonResp(res, requests);
       return;
@@ -691,7 +696,11 @@ export function createDashboardHandler(options: { replay?: (input: Record<string
     if (url.pathname === '/api/sessions' && method === 'DELETE') {
       const file = (url.searchParams.get('file') || '').trim();
       if (!file) { jsonResp(res, { error: 'file param required' }, 400); return; }
+      // 先落盘再删，避免 200ms 批写窗口内的记录被漏删。
+      requestStore.flush();
       db.deleteSession(file);
+      // 数据库删完还要清内存，否则下一轮会把已删的思考文本重新写回。
+      reasoningStore.delete(file);
       jsonResp(res, { ok: true });
       return;
     }
@@ -981,8 +990,9 @@ export function createDashboardHandler(options: { replay?: (input: Record<string
         try {
           const data = JSON.parse(body);
           if (typeof data.requestId !== 'string' || !data.requestId) { jsonResp(res, { ok: false, error: 'A saved requestId is required' }, 400); return; }
+          requestStore.flush();
           const saved = db.getReplayRequest(data.requestId);
-          if (!saved) { jsonResp(res, { ok: false, error: 'Original request snapshot is unavailable for this history entry' }, 404); return; }
+          if (!saved) { jsonResp(res, { ok: false, error: 'Original request snapshot is unavailable (snapshots are disabled by default; set AG_GATEWAY_SAVE_SNAPSHOTS=1 to enable)' }, 404); return; }
           const model = data.model === undefined ? saved.model : data.model;
           const aliases = new Set([...Object.keys(modelResolver.getFlatMap()), ...Object.keys(modelResolver.getProviderMap())]);
           if (typeof model !== 'string' || !model.trim() || !aliases.has(model)) { jsonResp(res, { ok: false, error: 'Select a configured model alias' }, 400); return; }

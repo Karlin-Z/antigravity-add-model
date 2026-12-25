@@ -1,4 +1,4 @@
-import { getEffortForModel } from '../reasoning-effort.js';
+import { resolveEffort } from '../reasoning-effort.js';
 /**
  * Zen (OpenCode) adapter
  *
@@ -102,9 +102,7 @@ export class ZenAdapter extends OpenAICompatAdapter {
     if (config?.topP != null) body.top_p = config.topP;
     if ((config as any)?.stopSequences?.length) body.stop = (config as any).stopSequences;
 
-    // Always maximum reasoning effort, regardless of per-model config.
-    // The Zen gateway forwards reasoning_effort to the underlying model.
-    const effort = (config as any)?.providerOptions?.openai?.reasoningEffort || getEffortForModel(model);
+    const effort = resolveEffort(config, model, (config as any)?.aliasModel);
     if (effort && effort !== 'default') body.reasoning_effort = effort;
 
     return body;

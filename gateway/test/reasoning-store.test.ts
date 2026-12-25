@@ -2,6 +2,7 @@ import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { reasoningStore, saveReasoning, injectReasoning, cleanupReasoningStore, computeAssistantFingerprint } from '../src/engine.js';
+import * as db from '../src/db.js';
 import { extractUsage, OpenAICompatAdapter } from '../src/adapters/openai.js';
 
 describe('ReasoningStore TTL', () => {
@@ -38,8 +39,8 @@ describe('ReasoningStore TTL', () => {
     const entry = reasoningStore.get('conv1');
     assert.ok(entry);
 
-    // Manually set timestamp to past
-    entry.timestamp = Date.now() - (31 * 60 * 1000); // 31 minutes ago
+    // Manually set timestamp to past (超过 24 小时 TTL)
+    entry.timestamp = Date.now() - (25 * 60 * 60 * 1000); // 25 hours ago
 
     // Run cleanup
     cleanupReasoningStore();
@@ -160,10 +161,58 @@ describe('attention fingerprint stability', () => {
     assert.equal(assistantA.reasoning_content, thoughtA);
     assert.notEqual(assistantPlanner.reasoning_content, thoughtA);
   });
+
+  it('anchors repeated identical assistant turns to distinct ordinals', () => {
+    const fp = computeAssistantFingerprint({ content: '', toolCalls });
+    saveReasoning('conv-ordinal', 'first read', fp, 0);
+    saveReasoning('conv-ordinal', 'second read', fp, 1);
+
+    const mk = () => ({
+      role: 'assistant' as const,
+      content: null,
+      tool_calls: [{ id: `call_${Math.random()}`, type: 'function' as const, function: { name: 'read_file', arguments: JSON.stringify({ path: 'a.ts', limit: 20 }) } }],
+    });
+    const first = mk();
+    const second = mk();
+    const messages = [
+      { role: 'user' as const, content: 'go' },
+      first,
+      { role: 'tool' as const, tool_call_id: 'x', content: 'body' },
+      second,
+      { role: 'tool' as const, tool_call_id: 'y', content: 'body' },
+    ];
+
+    injectReasoning(messages, 'conv-ordinal');
+
+    assert.equal(first.reasoning_content, 'first read');
+    assert.equal(second.reasoning_content, 'second read');
+  });
 });
 
-describe('upstream usage reporting', () => {
-  it('parses cached token fields from all known shapes', () => {
+describe('reasoning 缓存的生命周期清理', () => {
+  it('pruneReasoningCache 删除过期记录并保留未过期记录', () => {
+    const longAgo = Date.now() - 100 * 60 * 60 * 1000;
+    db.upsertReasoningCache('conv-prune', 'fp#0', 'old', longAgo);
+    db.upsertReasoningCache('conv-prune', 'fp#1', 'fresh');
+
+    db.pruneReasoningCache(72 * 60 * 60 * 1000);
+
+    const loaded = db.loadReasoningCache('conv-prune');
+    assert.equal(loaded.has('fp#0'), false);
+    assert.equal(loaded.get('fp#1'), 'fresh');
+  });
+
+  it('deleteSession 同时清掉该会话的 reasoning 缓存', () => {
+    db.upsertReasoningCache('conv-del', 'fp#0', 'text');
+    assert.equal(db.loadReasoningCache('conv-del').size, 1);
+
+    db.deleteSession('conv-del');
+
+    assert.equal(db.loadReasoningCache('conv-del').size, 0);
+  });
+});
+
+describe('upstream usage reporting', () => {  it('parses cached token fields from all known shapes', () => {
     assert.deepEqual(extractUsage({ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 80 } }), {
       promptTokens: 100,
       completionTokens: 5,

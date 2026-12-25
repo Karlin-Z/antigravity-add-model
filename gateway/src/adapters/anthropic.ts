@@ -3,6 +3,7 @@ import type { OpenAIMessage } from '../mapper.js';
 import type { StreamChunk, ModelAdapter } from './types.js';
 import { poolFetch } from '../http-pool.js';
 import { parseToolArgs } from '../utils/parse-tool-args.js';
+import { resolveEffort } from '../reasoning-effort.js';
 
 export class AnthropicAdapter implements ModelAdapter {
   provider = 'anthropic';
@@ -30,24 +31,26 @@ export class AnthropicAdapter implements ModelAdapter {
 
   /**
    * Thinking budget for `thinking: { type: 'enabled', budget_tokens }`.
-   * Returns null when thinking should be off. Overridden by gateway adapters
-   * that always run maximum thinking.
+   * 返回 null 表示关闭思考。档位统一由 resolveEffort 决定（显式 > 解析名 > 别名 > 兜底），
+   * compactionEffort 只用于形态级覆盖。
    */
-  protected thinkingBudget(maxTokens: number, config?: Record<string, unknown>): number | null {
-    const providerOptions = (config as any)?.providerOptions;
-    const reasoningEffort: string | undefined = providerOptions?.openai?.reasoningEffort;
-    if (config?.compactionEffort === 'none') return null;
-    if (!reasoningEffort) return null;
-    if (maxTokens <= 1024) throw new Error('Thinking requires maxOutputTokens greater than 1024');
-    // Approximate budget_tokens by effort level. Anthropic requires
-    // budget_tokens >= 1024, and <= max_tokens.
+  protected thinkingBudget(maxTokens: number, config?: Record<string, unknown>, model?: string): number | null {
+    const effort = resolveEffort(config, model || '', (config as any)?.aliasModel);
+    if (config?.compactionEffort === 'none' || effort === 'none') return null;
+    if (!effort) return null;
+    // Anthropic 要求 budget_tokens >= 1024 且小于 max_tokens。预算不足时安全跳过思考而不是抛错。
+    if (!Number.isFinite(maxTokens) || maxTokens <= 1024) return null;
+    if (config?.compactionEffort === 'low' || config?.compactionEffort === 'minimal') return 1024;
+    // 注意：之前 none/minimal/xhigh 全部落到 8192 兜底值，导致“选 none 反而开启思考”。
     const budgetByLevel: Record<string, number> = {
+      minimal: 1024,
       low: Math.min(2048, maxTokens - 1),
       medium: Math.min(8192, maxTokens - 1),
       high: Math.min(16384, maxTokens - 1),
+      xhigh: Math.min(32768, maxTokens - 1),
+      max: Math.min(32768, maxTokens - 1),
     };
-    if (config?.compactionEffort === 'low' || config?.compactionEffort === 'minimal') return 1024;
-    const budget = budgetByLevel[reasoningEffort] ?? Math.min(8192, maxTokens - 1);
+    const budget = budgetByLevel[effort] ?? Math.min(8192, maxTokens - 1);
     // Ensure we respect Anthropic's minimum (1024) and stay below max_tokens.
     return Math.max(1024, budget);
   }
@@ -169,8 +172,10 @@ export class AnthropicAdapter implements ModelAdapter {
     // Antigravity sets providerOptions.openai.reasoningEffort = 'low'|'medium'|'high'
     // when the user wants visible chain-of-thought. Anthropic uses a different
     // shape: `thinking: { type: 'enabled', budget_tokens: N }`.
-    const budget = this.thinkingBudget(maxTokens, config);
-    if (config?.compactionEffort === 'none') body.thinking = { type: 'disabled' };
+    const budget = this.thinkingBudget(maxTokens, config, model);
+    const effort = resolveEffort(config, model, (config as any)?.aliasModel);
+    // 显式选择 none 时必须真的关闭思考，而不是落入 budget 兜底值。
+    if (config?.compactionEffort === 'none' || effort === 'none') body.thinking = { type: 'disabled' };
     if (budget != null) {
       (body as any).thinking = { type: 'enabled', budget_tokens: budget };
     } else {

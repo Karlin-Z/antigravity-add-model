@@ -42,6 +42,8 @@ export interface MappedRequest {
   topK?: number;
   stopSequences?: string[];
   providerOptions?: { openai?: { reasoningEffort?: string } };
+  /** includeThoughts 只代表“需要返回思考内容”，作为最后的 effort 兜底提示，不参与显式覆盖。 */
+  thinkingHint?: string;
 }
 
 export interface MappedConfig {
@@ -52,6 +54,8 @@ export interface MappedConfig {
   topK?: number;
   stopSequences?: string[];
   providerOptions?: { openai?: { reasoningEffort?: string } };
+  /** 同上：includeThoughts 的兜底档位提示。 */
+  thinkingHint?: string;
 }
 
 function callId(name: string, idx: number): string {
@@ -314,6 +318,12 @@ function normalizeSchemaTypes(schema: unknown): void {
   }
 }
 
+/**
+ * IDE 模型设置允许选择的全部推理档位。
+ * 刻意独立于 reasoning-effort.ts 的窄类型（那套只用于本地配置文件的模型匹配）。
+ */
+export const VALID_IDE_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
 export function mapGenerationConfig(config: GenerationConfig | null | undefined): MappedConfig {
   if (!config) return {};
   const result: MappedConfig = {
@@ -323,10 +333,19 @@ export function mapGenerationConfig(config: GenerationConfig | null | undefined)
     topK: config.topK,
     stopSequences: config.stopSequences,
   };
+  // IDE 模型设置里显式选择的档位优先。注意：这里用的是独立完整集合，
+  // 不能复用 reasoning-effort.ts 的窄类型，否则 none/minimal/xhigh/max
+  // 会被误判为非法而静默回落到默认值。
+  const ideEffort = typeof config.reasoningEffort === 'string' ? config.reasoningEffort.trim().toLowerCase() : '';
+  if (ideEffort && VALID_IDE_EFFORTS.has(ideEffort)) {
+    result.providerOptions = { openai: { reasoningEffort: ideEffort } };
+  } else if (ideEffort) {
+    logger.warn(`[mapper] 忽略非法 reasoningEffort: ${config.reasoningEffort}`);
+  }
+  // includeThoughts 只表示“需要返回思考内容”，并不代表档位：
+  // 记为最后的兜底提示，避免把用户在 IDE 里配置的 low 覆盖成 medium。
   if (config.thinkingConfig?.includeThoughts) {
-    result.providerOptions = {
-      openai: { reasoningEffort: 'medium' },
-    };
+    result.thinkingHint = 'medium';
   }
   if (config.compactionReasoningEffort !== undefined) {
     let effort;

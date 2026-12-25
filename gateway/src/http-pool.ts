@@ -5,6 +5,8 @@ const DEFAULT_OPTS = {
   keepAliveMaxTimeout: 120_000,
   connections: 25,
   connectTimeout: 10_000,
+  // 上游支持 HTTP/2 时复用单条连接（多路复用），降低建连与队头阻塞开销。
+  allowH2: true,
 };
 
 class HttpPool {
@@ -22,6 +24,7 @@ class HttpPool {
           keepAliveTimeout: DEFAULT_OPTS.keepAliveTimeout,
           keepAliveMaxTimeout: DEFAULT_OPTS.keepAliveMaxTimeout,
           connections: DEFAULT_OPTS.connections,
+          allowH2: DEFAULT_OPTS.allowH2,
           pipelining: 1,
           connect: {
             timeout: DEFAULT_OPTS.connectTimeout,

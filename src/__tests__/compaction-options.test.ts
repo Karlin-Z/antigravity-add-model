@@ -231,6 +231,9 @@ describe('compaction provider options', () => {
         valid: false,
         error: 'Invalid compactionReasoningEffort',
       });
+    // reasoningEffort 额外允许 max（前端下拉框已提供，且 opencode-go 强制思考模型只接受 low/high/max）。
+    for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+      expect(validateCustomModel({ ...model(), reasoningEffort: effort }).valid).toBe(true);
   });
 
   it('preserves the explicit override for provider-opaque gateway aliases only', () => {
@@ -239,7 +242,15 @@ describe('compaction provider options', () => {
       generationConfig: { temperature: 0.2, compactionReasoningEffort: 'none' },
     });
     expect(applyRequestOptions({}, gateway, 'google', false)).toEqual({
+      generationConfig: { thinkingConfig: { thinkingBudget: 30000 }, reasoningEffort: 'xhigh' },
+    });
+    // 直连 Google（非 gateway）绝不能向官方 API 注入非标准字段 reasoningEffort。
+    expect(applyRequestOptions({}, { ...gateway, gateway: false }, 'google', false)).toEqual({
       generationConfig: { thinkingConfig: { thinkingBudget: 30000 } },
+    });
+    // 压缩请求优先级最高：即使 extraBody 里手写了 reasoningEffort，也只保留 compactionReasoningEffort。
+    expect(applyRequestOptions({ generationConfig: { reasoningEffort: 'high' } }, gateway, 'google', false, 'none')).toEqual({
+      generationConfig: { compactionReasoningEffort: 'none' },
     });
     expect(applyRequestOptions({}, { ...gateway, gateway: false }, 'google', false, 'none')).toEqual({
       generationConfig: { thinkingConfig: { thinkingBudget: 0 } },

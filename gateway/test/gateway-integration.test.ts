@@ -279,27 +279,37 @@ test('blocklists and rate limits reject before inference; settings reject auth d
 });
 
 test('SQLite history, sessions, search, pricing/cost, and replay are functional', async () => {
-  await api('/api/pricing', { openai: { 'model-primary': { input: 10, output: 20 } } });
-  await generate();
-  const history = await (await api('/api/requests')).json() as any[];
-  assert.ok(history.some(row => row.content === 'Hello world'));
-  assert.ok(history.some(row => row.content.includes('Test question')));
-  const sessions = await (await api('/api/sessions?date=' + new Date().toISOString().slice(0, 10))).json() as any[];
-  assert.ok(sessions.some(row => row.file === 'test-conversation'));
-  const rows = await (await api('/api/sessions/requests?file=test-conversation')).json() as any[];
-  assert.ok(rows.length > 1);
-  const search = await (await api('/api/search?q=Hello')).json() as any;
-  assert.ok(search.requests.total > 0);
-  const cost = await (await api('/api/cost?all=true')).json() as any;
-  assert.ok(cost.total.total_cost > 0); assert.ok(cost.byModel.some((row: any) => row.key === 'demo'));
-  assert.equal(cost.total.totalRequests, history.filter((row:any) => row.direction === 'outgoing').length);
-  const replay = await (await api('/api/replay', { model: 'demo', requestId: history.find(row => row.direction === 'outgoing' && row.content === 'Hello world').id })).json() as any;
-  assert.equal(replay.text, 'Hello world');
-  const disk = new DatabaseSync(path.join(process.env.AG_GATEWAY_DATA_DIR!, 'data', 'gateway.db'), { readOnly: true });
-  assert.ok((disk.prepare('select count(*) as count from requests').get() as any).count > 0); disk.close();
+  // 快照默认关闭，回放测试需显式开启。
+  const previousSnapshots = process.env.AG_GATEWAY_SAVE_SNAPSHOTS;
+  process.env.AG_GATEWAY_SAVE_SNAPSHOTS = '1';
+  try {
+    await api('/api/pricing', { openai: { 'model-primary': { input: 10, output: 20 } } });
+    await generate();
+    const history = await (await api('/api/requests')).json() as any[];
+    assert.ok(history.some(row => row.content === 'Hello world'));
+    assert.ok(history.some(row => row.content.includes('Test question')));
+    const sessions = await (await api('/api/sessions?date=' + new Date().toISOString().slice(0, 10))).json() as any[];
+    assert.ok(sessions.some(row => row.file === 'test-conversation'));
+    const rows = await (await api('/api/sessions/requests?file=test-conversation')).json() as any[];
+    assert.ok(rows.length > 1);
+    const search = await (await api('/api/search?q=Hello')).json() as any;
+    assert.ok(search.requests.total > 0);
+    const cost = await (await api('/api/cost?all=true')).json() as any;
+    assert.ok(cost.total.total_cost > 0); assert.ok(cost.byModel.some((row: any) => row.key === 'demo'));
+    assert.equal(cost.total.totalRequests, history.filter((row:any) => row.direction === 'outgoing').length);
+    const replay = await (await api('/api/replay', { model: 'demo', requestId: history.find(row => row.direction === 'outgoing' && row.content === 'Hello world').id })).json() as any;
+    assert.equal(replay.text, 'Hello world');
+    const disk = new DatabaseSync(path.join(process.env.AG_GATEWAY_DATA_DIR!, 'data', 'gateway.db'), { readOnly: true });
+    assert.ok((disk.prepare('select count(*) as count from requests').get() as any).count > 0); disk.close();
+  } finally {
+    if (previousSnapshots === undefined) delete process.env.AG_GATEWAY_SAVE_SNAPSHOTS;
+    else process.env.AG_GATEWAY_SAVE_SNAPSHOTS = previousSnapshots;
+  }
 });
 
 test('history replay restores the full original request from incoming or outgoing IDs and records the new result', async () => {
+  const previousSnapshots = process.env.AG_GATEWAY_SAVE_SNAPSHOTS;
+  process.env.AG_GATEWAY_SAVE_SNAPSHOTS = '1';
   const text = 'Replay full prompt '.repeat(70) + 'preserve-this-tail';
   const input = {
     contents: [{ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: 'Earlier assistant turn' }] }, { role: 'user', parts: [{ text: 'Follow-up question' }] }],
@@ -332,7 +342,28 @@ test('history replay restores the full original request from incoming or outgoin
     disk.close();
     await api('/api/sessions?file=replay-fixture', undefined, 'DELETE');
     assert.equal((await api('/api/replay', { requestId: outgoing.id, model: 'demo' })).status, 404);
-  } finally { await api('/api/models', setup); }
+  } finally {
+    await api('/api/models', setup);
+    if (previousSnapshots === undefined) delete process.env.AG_GATEWAY_SAVE_SNAPSHOTS;
+    else process.env.AG_GATEWAY_SAVE_SNAPSHOTS = previousSnapshots;
+  }
+});
+
+test('snapshots stay off by default so replay reports them as unavailable', async () => {
+  assert.equal(process.env.AG_GATEWAY_SAVE_SNAPSHOTS, undefined);
+  await generate(false, {}, { 'x-antigravity-conversation-id': 'no-snapshot-fixture' });
+  const history = await (await api('/api/sessions/requests?file=no-snapshot-fixture')).json() as any[];
+  const incoming = history.find(row => row.direction === 'incoming');
+  const outgoing = history.find(row => row.direction === 'outgoing');
+  assert.ok(incoming && outgoing);
+  const disk = new DatabaseSync(path.join(process.env.AG_GATEWAY_DATA_DIR!, 'data', 'gateway.db'), { readOnly: true });
+  const rows = disk.prepare('SELECT COUNT(*) AS count FROM request_snapshots WHERE request_id IN (?, ?)').get(incoming.id, outgoing.id) as any;
+  disk.close();
+  assert.equal(rows.count, 0);
+  const response = await api('/api/replay', { requestId: incoming.id, model: 'demo' });
+  assert.equal(response.status, 404);
+  assert.match((await response.json() as any).error, /AG_GATEWAY_SAVE_SNAPSHOTS/);
+  await api('/api/sessions?file=no-snapshot-fixture', undefined, 'DELETE');
 });
 
 test('remote listeners require explicit opt-in and strong credentials', async () => {

@@ -8,7 +8,7 @@
  */
 
 import { OpenAICompatAdapter } from './openai.js';
-import { getEffortForModel } from '../reasoning-effort.js';
+import { resolveEffort } from '../reasoning-effort.js';
 import type { OpenAIMessage } from '../mapper.js';
 
 export class NvidiaAdapter extends OpenAICompatAdapter {
@@ -46,10 +46,8 @@ export class NvidiaAdapter extends OpenAICompatAdapter {
     if ((config as any)?.stopSequences?.length) body.stop = (config as any).stopSequences;
 
     // NVIDIA supports reasoning_effort on stepfun and other reasoning models
-    const explicitEffort = (config as any)?.providerOptions?.openai?.reasoningEffort;
-    const perModelEffort = getEffortForModel(model);
-    const effort = explicitEffort || (perModelEffort && perModelEffort !== 'default' ? perModelEffort : null);
-    if (effort) body.reasoning_effort = effort;
+    const effort = resolveEffort(config, model, (config as any)?.aliasModel);
+    if (effort && effort !== 'default') body.reasoning_effort = effort;
 
     return body;
   }

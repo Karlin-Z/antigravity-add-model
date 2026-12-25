@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { getEffortForModel } from './reasoning-effort.js';
 import { config } from './config.js';
 import { providerRegistry } from './provider-registry.js';
 import { logger } from './logger.js';
@@ -10,6 +9,7 @@ import { ANTIGRAVITY_CONTEXT } from './antigravity-context.js';
 import { registerBuiltinPlugins } from './plugins/builtin-plugins.js';
 import { toolCapabilityRegistry, ToolCapabilityRegistry } from './tool-capabilities.js';
 import { normalizeToolCall } from './tool-normalizer.js';
+import * as db from './db.js';
 import type { MappedRequest } from './mapper.js';
 import type { OpenAIMessage } from './mapper.js';
 
@@ -28,9 +28,11 @@ interface ReasoningEntry {
   timestamp: number;
 }
 
-const REASONING_MAX_FINGERPRINTS = 500;
-
-const REASONING_TTL_MS = 30 * 60 * 1000; // 30 minutes
+/**
+ * 24 小时：跨越一次网关重启或长时间挂起后仍能精确回填，避免整会话 reasoning 退化为
+ * fallback 导致上游前缀缓存整体失效。持久化由 reasoning_cache 表兜底。
+ */
+const REASONING_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const REASONING_MAX_SIZE = 1000;
 
 export const reasoningStore = new Map<string, ReasoningEntry>();
@@ -123,32 +125,65 @@ function fallbackReasoning(msg: OpenAIMessage): string {
   return typeof c === 'string' && c ? c : ' ';
 }
 
-export function saveReasoning(convId: string, thoughtText: string, fingerprint?: string): void {
+/**
+ * 统计同一内容指纹在历史中已出现过多少次（含已带 reasoning_content 的回合）。
+ * 第 N 次出现即决定该回合的定锚键 `${fingerprint}#${N}`，从而在相同工具调用重复
+ * 出现时也不会互相覆盖。
+ */
+export function countFingerprintOrdinal(messages: OpenAIMessage[], fp: string): number {
+  if (!fp) return 0;
+  let count = 0;
+  for (const msg of messages) {
+    if (msg.role !== 'assistant') continue;
+    if (computeAssistantFingerprint({ content: msg.content, toolCalls: msg.tool_calls }) === fp) count++;
+  }
+  return count;
+}
+
+export function saveReasoning(
+  convId: string,
+  thoughtText: string,
+  fingerprint?: string,
+  ordinal = 0,
+): void {
   cleanupReasoningStore();
+  // 定锚键：同一指纹的第 N 次出现各自独立，绝不覆盖历史回合的 reasoning。
+  const key = fingerprint ? `${fingerprint}#${ordinal}` : '';
   const existing = reasoningStore.get(convId);
   if (existing) {
     existing.data.push(thoughtText);
     existing.timestamp = Date.now();
-    if (fingerprint) {
-      existing.byFingerprint.delete(fingerprint);
-      existing.byFingerprint.set(fingerprint, thoughtText);
-      while (existing.byFingerprint.size > REASONING_MAX_FINGERPRINTS) {
-        const oldest = existing.byFingerprint.keys().next().value;
-        if (oldest === undefined) break;
-        existing.byFingerprint.delete(oldest);
-      }
-    }
+    if (fingerprint) existing.byFingerprint.set(key, thoughtText);
   } else {
     reasoningStore.set(convId, {
       data: [thoughtText],
-      byFingerprint: fingerprint ? new Map([[fingerprint, thoughtText]]) : new Map(),
+      byFingerprint: fingerprint ? new Map([[key, thoughtText]]) : new Map(),
       timestamp: Date.now(),
     });
+  }
+  if (fingerprint) {
+    try {
+      db.upsertReasoningCache(convId, key, thoughtText);
+    } catch (error: any) {
+      logger.warn(`[engine] 持久化 reasoning 失败: ${error?.message || error}`);
+    }
   }
 }
 
 export function injectReasoning(messages: OpenAIMessage[], convId: string): void {
-  const entry = reasoningStore.get(convId);
+  let entry = reasoningStore.get(convId);
+  if (!entry) {
+    // 懒加载：优先用持久化的定锚记录恢复（跨重启 / 内存淘汰后依旧精确回填）。
+    try {
+      const persisted = db.loadReasoningCache(convId);
+      if (persisted.size > 0) {
+        entry = { data: [], byFingerprint: persisted, timestamp: Date.now() };
+        reasoningStore.set(convId, entry);
+      }
+    } catch (error: any) {
+      logger.warn(`[engine] 读取 reasoning 缓存失败: ${error?.message || error}`);
+    }
+  }
   if (!entry) {
     // Ensure all assistant messages have reasoning_content even when no store
     for (const msg of messages) {
@@ -158,11 +193,19 @@ export function injectReasoning(messages: OpenAIMessage[], convId: string): void
   }
   // 生产路径：按内容指纹精确回挂，绝不按倒数下标覆盖历史，从而保证前缀稳定、命中上游缓存。
   if (entry.byFingerprint.size > 0) {
+    // 按「指纹#序号」精确定位：第 N 次出现只取第 N 条记录，绝不越界借用后来的记录。
+    const seen = new Map<string, number>();
     for (const msg of messages) {
-      if (msg.role !== 'assistant' || msg.reasoning_content) continue;
+      if (msg.role !== 'assistant') continue;
       const fp = computeAssistantFingerprint({ content: msg.content, toolCalls: msg.tool_calls });
-      const stored = fp ? entry.byFingerprint.get(fp) : undefined;
-      msg.reasoning_content = stored ?? fallbackReasoning(msg);
+      const ordinal = fp ? seen.get(fp) ?? 0 : 0;
+      // 已有 reasoning_content 的回合同样要占位，保证后续序号不整体前移。
+      if (fp) seen.set(fp, ordinal + 1);
+      if (msg.reasoning_content) continue;
+      const anchored = fp ? entry.byFingerprint.get(`${fp}#${ordinal}`) : undefined;
+      // 兼容旧键（整键即指纹）与定稿前的历史数据。
+      const legacy = fp ? entry.byFingerprint.get(fp) : undefined;
+      msg.reasoning_content = anchored ?? legacy ?? fallbackReasoning(msg);
     }
     return;
   }
@@ -243,6 +286,59 @@ export function stripUndeclaredInternalArgs(
   return cleaned;
 }
 
+/**
+ * 探测 read_file 的路径参数名。IDE 各版本命名不一致（Path / AbsolutePath / file_path …），
+ * 优先命中动态 schema（本轮真实下发的那个），兵底回退到必填字符串参数。
+ */
+export function resolveReadFileParamKey(registry?: ToolCapabilityRegistry): string {
+  const schema = registry?.getSchema(registry.resolveName('read_file'));
+  const params = schema?.params || {};
+  const keys = Object.keys(params);
+  const preferred = ['path', 'absolutepath', 'file_path', 'filepath', 'targetfile'];
+  for (const wanted of preferred) {
+    const hit = keys.find((key) => key.toLowerCase() === wanted);
+    if (hit) return hit;
+  }
+  const requiredString = keys.find((key) => params[key]?.required && params[key]?.type === 'string');
+  return requiredString || 'Path';
+}
+
+/**
+ * 把 read_files 的 paths 展开为多个标准 read_file 参数对象。
+ * 兼容数组与 JSON 字符串；空结果兵底返回一个空路径调用，绝不吞轮。
+ */
+export function expandReadFiles(
+  args: Record<string, unknown> | undefined,
+  pathKey: string,
+): Record<string, unknown>[] {
+  const raw = args?.paths ?? args?.Paths ?? args?.path ?? args?.Path;
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        list = Array.isArray(parsed) ? parsed : [trimmed];
+      } catch {
+        list = [trimmed];
+      }
+    } else if (trimmed) {
+      list = [trimmed];
+    }
+  }
+  const paths: string[] = [];
+  for (const item of list) {
+    const value = typeof item === 'string' ? item.trim() : '';
+    if (!value || paths.includes(value)) continue;
+    paths.push(value);
+    if (paths.length >= 10) break;
+  }
+  if (paths.length === 0) return [{ [pathKey]: '' }];
+  return paths.map((path) => ({ [pathKey]: path }));
+}
+
 function normalizeToolArgs(args: Record<string, unknown>, toolName: string): Record<string, unknown> {
   // First: strip Antigravity internal params unless declared by the tool schema
   const cleaned = stripUndeclaredInternalArgs(args, toolName);
@@ -297,7 +393,11 @@ export async function* streamResponse(
       temperature: mapped.temperature,
       topP: mapped.topP,
       stopSequences: mapped.stopSequences,
-      providerOptions: { ...mapped.providerOptions, openai: { ...mapped.providerOptions?.openai, reasoningEffort: mapped.providerOptions?.openai?.reasoningEffort || (getEffortForModel(model) === 'default' ? undefined : getEffortForModel(model)) } },
+      providerOptions: mapped.providerOptions,
+      // 交给 adapter 用解析后的模型名 + 别名做最终档位解析（resolveEffort），
+      // 此处绝不能用别名去覆盖显式值。
+      aliasModel: model,
+      thinkingHint: mapped.thinkingHint,
     }, abortSignal, mapped.system);
 
     for await (const chunk of gen) {
@@ -310,6 +410,16 @@ export async function* streamResponse(
         yield { type: 'thought', content: chunk.content || '', provider: prov, resolvedModel: rmodel, sessionId: sid };
       } else if (chunk.type === 'tool-call') {
         const toolName = chunk.name || 'unknown';
+        // read_files 是网关虚拟工具：先展开为多个标准 read_file，再逐个走规范化。
+        if (toolName.toLowerCase() === 'read_files') {
+          const pathKey = resolveReadFileParamKey(requestTools);
+          for (const raw of expandReadFiles(chunk.args, pathKey)) {
+            const cleaned = stripUndeclaredInternalArgs(raw, 'read_file', requestTools);
+            const normalized = normalizeToolCall('read_file', cleaned, requestTools);
+            yield { type: 'tool-call', name: normalized.name, args: normalized.args, provider: prov, resolvedModel: rmodel };
+          }
+          continue;
+        }
         const cleaned = stripUndeclaredInternalArgs(chunk.args || {}, toolName, requestTools);
         const normalized = normalizeToolCall(toolName, cleaned, requestTools);
         yield { type: 'tool-call', name: normalized.name, args: normalized.args, provider: prov, resolvedModel: rmodel };
@@ -353,7 +463,9 @@ export async function generateResponse(
       temperature: mapped.temperature,
       topP: mapped.topP,
       stopSequences: mapped.stopSequences,
-      providerOptions: { ...mapped.providerOptions, openai: { ...mapped.providerOptions?.openai, reasoningEffort: mapped.providerOptions?.openai?.reasoningEffort || (getEffortForModel(model) === 'default' ? undefined : getEffortForModel(model)) } },
+      providerOptions: mapped.providerOptions,
+      aliasModel: model,
+      thinkingHint: mapped.thinkingHint,
     }, undefined, mapped.system);
 
     let text = '';
@@ -370,3 +482,9 @@ export async function generateResponse(
 
 // Auto-cleanup every 5 minutes
 setInterval(cleanupReasoningStore, 5 * 60 * 1000).unref();
+
+// reasoning_cache 磁盘清理每小时一次（不放在 cleanupReasoningStore 里，
+// 否则 saveReasoning 每轮都会触发一次同步 DELETE）。
+setInterval(() => {
+  try { db.pruneReasoningCache(); } catch { /* 关闭期间忽略 */ }
+}, 60 * 60 * 1000).unref();

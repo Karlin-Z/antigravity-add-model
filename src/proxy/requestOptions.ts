@@ -122,6 +122,8 @@ function applyCompactionEffort(
       // Gateway aliases do not reveal the eventual provider. Preserve the
       // explicit compaction choice for its provider-specific mapping instead.
       delete generation.thinkingConfig;
+      // 防御：extraBody 里手写的 reasoningEffort 不得残留，压缩档位拥有最高优先级。
+      delete generation.reasoningEffort;
       generation.compactionReasoningEffort = effort;
       result.generationConfig = generation;
       return;
@@ -251,6 +253,11 @@ export function applyRequestOptions(
     if (model.maxOutputTokens !== undefined) generation.maxOutputTokens = model.maxOutputTokens;
     if (compactionEffort === undefined && model.thinkingBudget !== undefined)
       generation.thinkingConfig = { thinkingBudget: model.thinkingBudget };
+    // 网关别名：把模型编辑页选择的能力档位（reasoningEffort）透传给网关，
+    // 由网关换算为最终服务商参数。只对 gateway 模型写入，绝不能向直连
+    // Google Gemini API 的模型注入非标准字段 generationConfig.reasoningEffort。
+    if (compactionEffort === undefined && model.gateway && model.reasoningEffort !== undefined)
+      generation.reasoningEffort = model.reasoningEffort;
     result.generationConfig = generation;
   } else {
     result.stream = stream;

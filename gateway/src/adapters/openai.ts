@@ -1,7 +1,7 @@
 import type { OpenAIMessage } from '../mapper.js';
 import type { StreamChunk, StreamUsage, ModelAdapter } from './types.js';
 import { poolFetch } from '../http-pool.js';
-import { getEffortForModel } from '../reasoning-effort.js';
+import { resolveEffort } from '../reasoning-effort.js';
 import { logger } from '../logger.js';
 import { parseToolArgs } from '../utils/parse-tool-args.js';
 import { openAIEndpoint, workersAIBaseUrl } from '../provider-endpoints.js';
@@ -273,11 +273,9 @@ export class OpenAICompatAdapter implements ModelAdapter {
     if (config?.temperature != null) body.temperature = config.temperature;
     if (config?.topP != null) body.top_p = config.topP;
     if ((config as any)?.stopSequences?.length) body.stop = (config as any).stopSequences;
-    // Reasoning effort: check explicit providerOptions first, then per-model config
-    const explicitEffort = (config as any)?.providerOptions?.openai?.reasoningEffort;
-    const perModelEffort = getEffortForModel(model);
-    const effort = explicitEffort || (perModelEffort && perModelEffort !== 'default' ? perModelEffort : null);
-    if (effort) body.reasoning_effort = effort;
+    // Reasoning effort: 统一由 resolveEffort 决定（显式 > 解析名 > 别名 > includeThoughts 兜底）。
+    const effort = resolveEffort(config, model, (config as any)?.aliasModel);
+    if (effort && effort !== 'default') body.reasoning_effort = effort;
     if (config?.compactionEffort && this.provider === 'openrouter') {
       delete body.reasoning_effort;
       body.reasoning = config.compactionEffort === 'none'
@@ -342,6 +340,10 @@ export class OpenAICompatAdapter implements ModelAdapter {
         logger.warn(`[${this.provider}] endpoint rejected stream_options; retrying without usage reporting`);
         response = await send();
         if (response.ok) return response;
+      }
+      // 上游拒绝 effort 值时给出明确提示：否则用户只会看到“莫名 400”。
+      if (response.status === 400 && body.reasoning_effort !== undefined && /reasoning[_-]?effort/i.test(err)) {
+        logger.warn(`[${this.provider}] 上游拒绝 reasoning_effort=${String(body.reasoning_effort)}，请在 IDE 模型设置或 reasoning-effort.json 中改用受支持的档位`);
       }
       // Debug-level exact body: 400s like "[1214] messages illegal" are only
       // diagnosable with the precise payload. Never logged at default levels.

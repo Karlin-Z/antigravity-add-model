@@ -147,10 +147,13 @@ export function validateCustomModel(model: unknown): ValidationResult {
   for (const field of ['enabled', 'rawUrl', 'gateway', 'supportsVision', 'supportsThinking', 'encryptedHeaders', 'encryptedGoogleAccounts']) {
     if (m[field] !== undefined && typeof m[field] !== 'boolean') return { valid: false, error: `${field} must be a boolean` };
   }
-  for (const field of ['reasoningEffort', 'compactionReasoningEffort']) {
-    if (m[field] !== undefined && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(m[field] as string)) {
-      return { valid: false, error: `Invalid ${field}` };
-    }
+  // reasoningEffort 允许 max（前端下拉框已提供，且 opencode-go 的强制思考模型
+  // 只接受 low/high/max）；compactionReasoningEffort 保持原有 6 档，避免改变压缩契约。
+  if (m.reasoningEffort !== undefined && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(m.reasoningEffort as string)) {
+    return { valid: false, error: 'Invalid reasoningEffort' };
+  }
+  if (m.compactionReasoningEffort !== undefined && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(m.compactionReasoningEffort as string)) {
+    return { valid: false, error: 'Invalid compactionReasoningEffort' };
   }
   for (const field of ['contextWindow', 'maxOutputTokens', 'thinkingBudget', 'timeout', 'idleTimeout', 'retryBudgetMs', 'maxRetries']) {
     const value = m[field];

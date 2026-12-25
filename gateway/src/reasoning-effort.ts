@@ -123,6 +123,39 @@ export function getEffortForModel(resolvedModel: string): ReasoningEffort | null
   return _config.models[resolvedModel] || null;
 }
 
+/**
+ * 统一的最终 effort 解析——**唯一取值来源**。
+ *
+ * 优先级（高 → 低）：
+ *  1. `providerOptions.openai.reasoningEffort`（已由 mapper 保证 compaction > IDE 显式）
+ *  2. reasoning-effort.json 中解析后的模型名
+ *  3. reasoning-effort.json 中别名（Antigravity 发给网关的名字）
+ *  4. `thinkingHint`（includeThoughts 的兜底 medium）
+ *
+ * 关键约束：`compactionEffort` **不参与**优先级判断。它只用于决定参数形态
+ * （openrouter 的 reasoning 对象、anthropic 的 disabled、google 的预算换算）。
+ * 这样 `streamWithThinkingRetry` 改写 providerOptions 时不会被 compactionEffort
+ * 覆盖，降级重试才能真正生效。
+ */
+export function resolveEffort(
+  config: Record<string, unknown> | undefined,
+  resolvedModel: string,
+  aliasModel?: string,
+): string | undefined {
+  const explicit = (config as any)?.providerOptions?.openai?.reasoningEffort;
+  if (typeof explicit === 'string' && explicit && explicit !== 'default') return explicit;
+
+  for (const name of [resolvedModel, aliasModel]) {
+    if (!name) continue;
+    const effort = getEffortForModel(name);
+    if (effort && effort !== 'default') return effort;
+  }
+
+  const hint = (config as any)?.thinkingHint;
+  if (typeof hint === 'string' && hint) return hint;
+  return undefined;
+}
+
 export function reload(): void {
   loadFromDisk();
 }

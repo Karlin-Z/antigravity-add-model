@@ -1,4 +1,4 @@
-import { getEffortForModel } from '../reasoning-effort.js';
+import { resolveEffort } from '../reasoning-effort.js';
 /**
  * OpenAI Responses API over an OpenCode gateway base URL (Go /responses,
  * Zen /responses). Used for models the gateways do NOT serve over
@@ -87,7 +87,7 @@ export function buildResponsesRequest(
     // reasoning models restrict them.
 
   };
-  const effort = (config as any)?.providerOptions?.openai?.reasoningEffort || getEffortForModel(model);
+  const effort = resolveEffort(config, model, (config as any)?.aliasModel);
   if (effort && effort !== 'default') body.reasoning = { effort: effort === 'max' ? 'high' : effort };
   if (instructions) body.instructions = instructions;
   if (tools && Object.keys(tools).length > 0) {

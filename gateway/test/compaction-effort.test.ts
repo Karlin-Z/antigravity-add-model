@@ -9,6 +9,8 @@ import { AnthropicAdapter } from '../src/adapters/anthropic.js';
 import { GatewayMessagesAdapter } from '../src/adapters/gateway-messages.js';
 import { GoogleAdapter } from '../src/adapters/google.js';
 import { buildResponsesRequest } from '../src/adapters/gateway-responses.js';
+import { OpencodeGoAdapter, normalizeGoEffort, streamWithThinkingRetry, clearThinkingFallbackCache } from '../src/adapters/opencode-go.js';
+import { setModelReasoningEffort, resolveEffort } from '../src/reasoning-effort.js';
 import { mapGenerationConfig } from '../src/mapper.js';
 
 const filename = dataFile('models.json');
@@ -17,6 +19,8 @@ const originalEffort = process.env.COMPACTION_REASONING_EFFORT;
 afterEach(() => {
   fs.writeFileSync(filename, original);
   modelResolver.reload();
+  setModelReasoningEffort('fixture-model', null);
+  clearThinkingFallbackCache();
   if (originalEffort === undefined) delete process.env.COMPACTION_REASONING_EFFORT;
   else process.env.COMPACTION_REASONING_EFFORT = originalEffort;
 });
@@ -84,7 +88,9 @@ test('native compaction metadata overrides inherited thinking only for the marke
   const normal = mapGenerationConfig(original);
   assert.equal(normal.compactionEffort, undefined);
   assert.equal(normal.temperature, 0.8);
-  assert.deepEqual(normal.providerOptions, { openai: { reasoningEffort: 'medium' } });
+  // includeThoughts 只产生兜底提示，不再伪装成显式 medium 覆盖用户配置。
+  assert.equal(normal.thinkingHint, 'medium');
+  assert.equal(normal.providerOptions, undefined);
   assert.deepEqual(mapGenerationConfig({ ...original, compactionReasoningEffort: 'inherit' }), normal);
   assert.throws(() => mapGenerationConfig({ compactionReasoningEffort: 'turbo' }), (error: any) => error.status === 400);
 });
@@ -136,4 +142,69 @@ test('Google compaction maps effort to each Gemini family and leaves ordinary ge
   assert.deepEqual(build('gemini-3.8-flash', 'none'), { thinkingLevel: 'LOW' }, 'do not assume future Flash models support minimal');
   const normal = (adapter as any).buildRequest('gemini-3-pro-preview', messages, undefined, { maxTokens: 20000, providerOptions: { openai: { reasoningEffort: 'high' } } });
   assert.equal(normal.generationConfig.thinkingConfig, undefined);
+});
+
+test('IDE reasoningEffort beats the includeThoughts hint and the config lookup order is explicit > resolved > alias', () => {
+  setModelReasoningEffort('fixture-model', 'low');
+  const adapter = new OpenAICompatAdapter('openai', 'https://example.invalid/v1', 'fixture-key');
+
+  // includeThoughts 只产生 thinkingHint，不再伪装成显式 medium 覆盖用户配置。
+  const hinted = mapGenerationConfig({ thinkingConfig: { includeThoughts: true } });
+  assert.equal(hinted.thinkingHint, 'medium');
+  assert.equal(hinted.providerOptions, undefined);
+  assert.equal((adapter as any).buildRequest('fixture-model', messages, undefined, hinted).reasoning_effort, 'low');
+
+  // IDE 显式档位优先于模型配置与兜底提示。
+  const ide = mapGenerationConfig({ thinkingConfig: { includeThoughts: true }, reasoningEffort: 'high' });
+  assert.deepEqual(ide.providerOptions, { openai: { reasoningEffort: 'high' } });
+  assert.equal((adapter as any).buildRequest('fixture-model', messages, undefined, ide).reasoning_effort, 'high');
+
+  // 别名也能命中配置（网关别名与解析后模型名不一致时）。
+  assert.equal(resolveEffort(undefined, 'resolved-unknown-model', 'fixture-model'), 'low');
+  assert.equal(resolveEffort(undefined, 'resolved-unknown-model'), undefined);
+});
+
+test('OpenCode Go normalizes xhigh to max, keeps medium, and locally downgrades mandated-thinking models', () => {
+  const adapter = new OpencodeGoAdapter('opencode-go', 'https://example.invalid/v1', 'fixture-key');
+  const build = (effort: string, forceLow = false) =>
+    (adapter as any).buildRequest('deepseek-v4.1-flash', messages, undefined, {
+      providerOptions: { openai: { reasoningEffort: normalizeGoEffort(effort, forceLow) } },
+    });
+  assert.equal(build('xhigh').reasoning_effort, 'max');
+  assert.equal(build('medium').reasoning_effort, 'medium', '实测 5,682 次 medium 全部成功，继续透传');
+  assert.equal(build('low').reasoning_effort, 'low');
+  assert.equal(build('high').reasoning_effort, 'high');
+  // 已记录强制思考降级后 none/minimal 直接本地降为 low，不再每轮试错。
+  assert.equal(normalizeGoEffort('none', true), 'low');
+  assert.equal(normalizeGoEffort('minimal', true), 'low');
+  assert.equal(normalizeGoEffort('none', false), 'none');
+});
+
+test('compactionEffort=none still retries with low when the upstream mandates thinking', async () => {
+  const sent: (string | undefined)[] = [];
+  async function* run(cfg: any) {
+    sent.push(cfg?.providerOptions?.openai?.reasoningEffort);
+    if (sent.length === 1) throw new Error('[1210] model always engages in thinking');
+    yield { type: 'text' as const, content: 'ok' };
+  }
+  const config = { compactionEffort: 'none', providerOptions: { openai: { reasoningEffort: 'none' } } };
+  const chunks: any[] = [];
+  for await (const chunk of streamWithThinkingRetry(config, run as any, undefined, 'opencode-go:deepseek-v4.1-flash')) chunks.push(chunk);
+  assert.deepEqual(sent, ['none', 'low'], 'compactionEffort 不得覆盖降级重试的唯一取值来源');
+  assert.equal(chunks[0].content, 'ok');
+});
+
+test('Anthropic maps every IDE effort level without silently enabling thinking', () => {
+  const adapter = new AnthropicAdapter('https://example.invalid/v1', 'fixture-key');
+  const build = (effort: string, maxTokens = 40000) =>
+    (adapter as any).buildRequest('claude-fixture', messages, undefined, { maxTokens, providerOptions: { openai: { reasoningEffort: effort } } });
+  assert.deepEqual(build('none').thinking, { type: 'disabled' });
+  assert.deepEqual(build('minimal').thinking, { type: 'enabled', budget_tokens: 1024 });
+  assert.deepEqual(build('low').thinking, { type: 'enabled', budget_tokens: 2048 });
+  assert.deepEqual(build('medium').thinking, { type: 'enabled', budget_tokens: 8192 });
+  assert.deepEqual(build('high').thinking, { type: 'enabled', budget_tokens: 16384 });
+  assert.deepEqual(build('xhigh').thinking, { type: 'enabled', budget_tokens: 32768 });
+  assert.deepEqual(build('max').thinking, { type: 'enabled', budget_tokens: 32768 });
+  // 预算不足时安全跳过思考，而不是直接抛错。
+  assert.equal(build('high', 1024).thinking, undefined);
 });

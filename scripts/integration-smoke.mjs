@@ -95,7 +95,17 @@ try {
   const history = new DatabaseSync(path.join(gatewayData, 'data', 'gateway.db'), { readOnly: true });
   try {
     assert.equal(history.prepare('SELECT COUNT(*) AS count FROM sessions').get().count, 1, 'Two turns in one desktop conversation must remain one gateway session');
-    assert.equal(history.prepare('SELECT COUNT(DISTINCT session_id) AS count FROM requests').get().count, 1);
+    let requestCount = 0;
+    let distinctSessions = 0;
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      requestCount = history.prepare('SELECT COUNT(*) AS count FROM requests').get().count;
+      distinctSessions = history.prepare('SELECT COUNT(DISTINCT session_id) AS count FROM requests').get().count;
+      if (requestCount >= 4 && distinctSessions === 1) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(requestCount, 4, 'Two turns should persist both incoming and outgoing request records after batched flush');
+    assert.equal(distinctSessions, 1);
   } finally { history.close(); }
   const health = await fetch(`http://127.0.0.1:${port}/health`);
   assert.equal(health.status, 200);
