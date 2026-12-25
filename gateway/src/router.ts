@@ -85,8 +85,28 @@ export class Router {
   ): AsyncGenerator<StreamChunk & { provider?: string; resolvedModel?: string }> {
     // Create server-side timeout signal
     const timeoutMs = (config?.requestTimeoutMs as number) || 300000; // 5 minutes default
+    const maxDurationMs = Math.max(timeoutMs * 6, 1_800_000); // 30 minutes hard ceiling
+    const startedAt = Date.now();
     const timeoutController = new AbortController();
-    const timeoutId = setTimeout(() => timeoutController.abort(), timeoutMs);
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let lastActivityResetAt = startedAt;
+    const resetThrottleMs = Math.min(1000, Math.max(10, Math.floor(timeoutMs / 4)));
+    const armTimeout = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      const remaining = maxDurationMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
+        timeoutController.abort();
+        return;
+      }
+      timeoutId = setTimeout(() => timeoutController.abort(), Math.min(timeoutMs, remaining));
+    };
+    const touchActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityResetAt < resetThrottleMs) return;
+      lastActivityResetAt = now;
+      armTimeout();
+    };
+    armTimeout();
 
     // Combine with client abort signal
     const combinedSignal = signal
@@ -205,7 +225,10 @@ export class Router {
               const gen = adapter.stream(resolvedModel, messages, tools, config, combinedSignal, system);
             for await (const chunk of gen) {
               if (chunk.type === 'error') throw new Error(chunk.content || 'provider error');
-              if (((chunk.type === 'text' || chunk.type === 'thought') && chunk.content) || chunk.type === 'tool-call') hasStreamedData = true;
+              if (((chunk.type === 'text' || chunk.type === 'thought') && chunk.content) || chunk.type === 'tool-call') {
+                hasStreamedData = true;
+                touchActivity();
+              }
               yield { ...chunk, provider: providerId, resolvedModel };
             }
             if (!hasStreamedData) throw new Error('Provider returned an empty completion');
@@ -350,7 +373,10 @@ export class Router {
               const gen = adapter.stream(resolvedModel, messages, tools, config, combinedSignal, system);
               for await (const chunk of gen) {
                 if (chunk.type === 'error') throw new Error(chunk.content || 'provider error');
-                if (((chunk.type === 'text' || chunk.type === 'thought') && chunk.content) || chunk.type === 'tool-call') hasStreamedData = true;
+                if (((chunk.type === 'text' || chunk.type === 'thought') && chunk.content) || chunk.type === 'tool-call') {
+                  hasStreamedData = true;
+                  touchActivity();
+                }
                 yield { ...chunk, provider: providerId, resolvedModel };
               }
               if (!hasStreamedData) throw new Error('Provider returned an empty completion');
@@ -406,7 +432,7 @@ export class Router {
 
     yield { type: 'error', content: `All providers failed: ${lastError || 'unknown'}` };
     } finally {
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 }

@@ -35,6 +35,18 @@ import { isGoogleQuotaFailure } from './googlePoolFailover';
 import { reasoningReplayCache } from './reasoningReplay';
 import { ensureLocalGatewayRunning, isConnectionRefusedError, isLoopbackUrl } from './gatewayAutoStart';
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
+export const DEFAULT_GATEWAY_TIMEOUT_MS = 360_000;
+export const STREAM_MAX_DURATION_MS = 1_800_000;
+
+export function resolveDefaultTimeoutMs(model: Pick<CustomModel, 'timeout' | 'gateway'>): number {
+  return model.timeout ?? (model.gateway ? DEFAULT_GATEWAY_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS);
+}
+
+export function resolveStreamRemainingMs(attemptTimeoutMs: number, elapsedMs: number): number {
+  return Math.max(1_000, Math.max(attemptTimeoutMs, STREAM_MAX_DURATION_MS) - Math.max(0, elapsedMs));
+}
+
 const circuits = new CircuitBreaker();
 const controllers = new Set<AbortController>();
 const counts = {
@@ -244,7 +256,8 @@ export async function runCustomModelRequest(
   res.once('close', onClose);
   let completed = false;
   let upstreamOutput = false;
-  const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120_000, 120_000));
+  const primaryTimeout = resolveDefaultTimeoutMs(primary);
+  const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primaryTimeout, DEFAULT_REQUEST_TIMEOUT_MS));
   let failure = new UpstreamError('No configured model is currently available.', 503);
   let effectiveModel = primary;
   const diagnostic = beginDiagnosticRequest({
@@ -311,6 +324,7 @@ export async function runCustomModelRequest(
           }
         };
         let request: http.ClientRequest | undefined;
+        let upstream: http.IncomingMessage | undefined;
         let accountLease: GoogleAccountLease | undefined;
         let totalTimer: ReturnType<typeof setTimeout> | undefined;
         let headerLatencyMs: number | undefined;
@@ -425,6 +439,15 @@ export async function runCustomModelRequest(
           }
           counts.upstreamAttempts += 1;
           const upstreamStartedAt = Date.now();
+          const attemptTimeoutMs = Math.min(resolveDefaultTimeoutMs(model), remaining);
+          const armTotalTimer = (ms: number) => {
+            if (totalTimer) clearTimeout(totalTimer);
+            totalTimer = setTimeout(() => {
+              const error = new UpstreamError('Upstream request timeout.', 504);
+              if (upstream && !upstream.destroyed) upstream.destroy(error);
+              request?.destroy(error);
+            }, ms);
+          };
           const sendUpstream = () =>
             new Promise<http.IncomingMessage>((resolve, reject) => {
               request = (url.protocol === 'https:' ? https : http).request(
@@ -436,14 +459,10 @@ export async function runCustomModelRequest(
               request.setTimeout(model.idleTimeout ?? 30_000, () =>
                 request?.destroy(new UpstreamError('Upstream idle timeout.', 504)),
               );
-              totalTimer = setTimeout(
-                () => request?.destroy(new UpstreamError('Upstream request timeout.', 504)),
-                Math.min(model.timeout ?? 120_000, remaining),
-              );
+              armTotalTimer(attemptTimeoutMs);
               signal.addEventListener('abort', abort, { once: true });
               request.end(JSON.stringify(payload));
             });
-          let upstream: http.IncomingMessage;
           try {
             upstream = await sendUpstream();
           } catch (error) {
@@ -536,8 +555,12 @@ export async function runCustomModelRequest(
                 chunk.delta?.thinking ||
                 chunk.delta?.partial_json ||
                 chunk.candidates?.[0]?.content?.parts?.length
-              )
+              ) {
+                if (!upstreamOutput && model.timeout === undefined && primary.retryBudgetMs === undefined) {
+                  armTotalTimer(resolveStreamRemainingMs(attemptTimeoutMs, Date.now() - upstreamStartedAt));
+                }
                 upstreamOutput = true;
+              }
               if (
                 chunk.type === 'message_stop' ||
                 chunk.choices?.[0]?.finish_reason ||

@@ -2,7 +2,17 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import * as http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { CustomModel } from '../proxy';
-import { buildFallbackChain, getProxyMetrics, runCustomModelRequest, stopCustomRequests } from '../proxy/customRequest';
+import {
+  buildFallbackChain,
+  DEFAULT_GATEWAY_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  getProxyMetrics,
+  resolveDefaultTimeoutMs,
+  resolveStreamRemainingMs,
+  runCustomModelRequest,
+  stopCustomRequests,
+  STREAM_MAX_DURATION_MS,
+} from '../proxy/customRequest';
 import { stopCleanupInterval } from '../proxy/shared';
 import { CircuitBreaker } from '../proxy/circuitBreaker';
 import { applyRequestOptions, parseRetryAfter, trimContext } from '../proxy/requestOptions';
@@ -1029,6 +1039,68 @@ describe('real upstream HTTP routing', () => {
     const url = await proxy([model(upstream, { idleTimeout: 25, timeout: 100, maxRetries: 1 })]);
     expect((await fetch(url)).status).toBe(200);
     expect(attempts).toBe(2);
+  });
+
+  it('resolves separate default timeouts for direct and gateway models', () => {
+    expect(resolveDefaultTimeoutMs({})).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
+    expect(resolveDefaultTimeoutMs({ gateway: { url: 'http://127.0.0.1:51000', token: 't' } })).toBe(
+      DEFAULT_GATEWAY_TIMEOUT_MS,
+    );
+    expect(resolveDefaultTimeoutMs({ timeout: 45_000, gateway: { url: 'http://127.0.0.1:51000', token: 't' } })).toBe(
+      45_000,
+    );
+    expect(resolveStreamRemainingMs(DEFAULT_GATEWAY_TIMEOUT_MS, 5_000)).toBe(STREAM_MAX_DURATION_MS - 5_000);
+    expect(resolveStreamRemainingMs(DEFAULT_GATEWAY_TIMEOUT_MS, STREAM_MAX_DURATION_MS + 10_000)).toBe(1_000);
+  });
+
+  it('keeps SSE alive across idleTimeout when keep-alive comments arrive', async () => {
+    const upstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': keep-alive\n\n');
+      let ticks = 0;
+      const timer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(timer);
+          return;
+        }
+        ticks += 1;
+        if (ticks < 6) {
+          res.write(': keep-alive\n\n');
+          return;
+        }
+        clearInterval(timer);
+        sse(res, { choices: [{ delta: { content: 'alive' }, finish_reason: 'stop' }] });
+        res.end('data: [DONE]\n\n');
+      }, 20);
+      res.on('close', () => clearInterval(timer));
+    });
+    const url = await proxy([model(upstream, { idleTimeout: 60, timeout: 1_000, maxRetries: 0 })], true);
+    const response = await fetch(url);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('alive');
+  });
+
+  it('enforces explicit total timeout even while keep-alive comments arrive without model output', async () => {
+    const upstream = await serve((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': keep-alive\n\n');
+      const timer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(timer);
+          return;
+        }
+        res.write(': keep-alive\n\n');
+      }, 20);
+      res.on('close', () => clearInterval(timer));
+    });
+    const url = await proxy([model(upstream, { idleTimeout: 500, timeout: 80, maxRetries: 0 })], true);
+    const started = Date.now();
+    const response = await fetch(url);
+    const elapsed = Date.now() - started;
+    expect(response.status).toBe(504);
+    expect(await response.text()).toContain('Upstream request timeout.');
+    expect(elapsed).toBeGreaterThanOrEqual(60);
+    expect(elapsed).toBeLessThan(450);
   });
 
   it('never retries or switches models after partial client-visible stream output', async () => {
