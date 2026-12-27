@@ -2500,6 +2500,21 @@ window.addEventListener('DOMContentLoaded', () => {
       const fallback = heading.parentElement?.parentElement || heading.parentElement;
       return fallback && root.contains(fallback) ? fallback : root;
     }
+    // Antigravity 2.43+ split Models and Usage into separate settings screens and
+    // renamed their headings (for example "模型" / "Orchestrator 设置"), so no
+    // legacy heading matches anymore. Anchor on the active Models nav item instead
+    // and mount into the visible settings content column.
+    const activeModelsNav = root.querySelector<HTMLElement>(
+      '[data-testid="settings-nav-item-Models"][aria-current="page"]',
+    );
+    const modelsScreenRequested = /[?&#]settingsScreen=Models(?:&|#|$)/.test(
+      window.location.search + window.location.hash,
+    );
+    if (activeModelsNav || modelsScreenRequested) {
+      const scroller = root.querySelector<HTMLElement>('[data-testid="settings-main-scroller"]');
+      const panel = scroller ? findVisibleSettingsPanel(scroller) : null;
+      if (panel) return panel;
+    }
     const refresh = findRefreshButton(root);
     const legacy = refresh?.parentElement?.parentElement?.parentElement;
     if (
@@ -2510,6 +2525,36 @@ window.addEventListener('DOMContentLoaded', () => {
     )
       return legacy;
     return null;
+  }
+  function findVisibleSettingsPanel(scroller: HTMLElement): HTMLElement | null {
+    // Find the visible page heading of the active settings screen, then climb to
+    // the content column directly inside its scroll container.
+    const heading = Array.from(scroller.querySelectorAll<HTMLElement>('h1,h2,h3,h4,[role="heading"]')).find(
+      (node) => isSettingsContent(node),
+    );
+    if (heading) {
+      let node: HTMLElement | null = heading;
+      while (node && node !== scroller) {
+        const parent = node.parentElement;
+        if (parent && (parent.classList.contains('overflow-y-auto') || parent.classList.contains('overflow-auto')))
+          return node;
+        node = parent;
+      }
+      return heading.parentElement?.parentElement || heading.parentElement || null;
+    }
+    // No heading available: descend through the single visible-child wrapper chain.
+    const visibleChildren = (node: HTMLElement): HTMLElement[] =>
+      Array.from(node.children).filter(
+        (child): child is HTMLElement => child instanceof HTMLElement && isSettingsContent(child),
+      );
+    const top = visibleChildren(scroller);
+    if (top.length !== 1) return null;
+    let current = top[0];
+    for (;;) {
+      const children = visibleChildren(current);
+      if (children.length !== 1) return current;
+      current = children[0];
+    }
   }
   function injectCustomModelsSection(): void {
     const mount = findSettingsMount();
@@ -2581,7 +2626,11 @@ window.addEventListener('DOMContentLoaded', () => {
       if (trigger?.closest('[role="menuitem"], [role="menuitemradio"]')) return false;
       const leaves = Array.from(candidate.querySelectorAll<HTMLElement>('*')).filter((node) => !node.children.length);
       const labels = leaves.map((node) => node.textContent?.trim() || '').filter(Boolean);
-      return labels.slice(0, 2).includes('Model') && labels.some((label) => /^View\s+Usage$/i.test(label));
+      // 2.43+ exposes stable test ids on the model selector menu; older builds and
+      // localized UIs are matched by their header / usage labels instead.
+      if (candidate.querySelector('[data-testid="model-selector-view-usage"], [data-testid="model-selector-manage-api-key"]')) return true;
+      return labels.slice(0, 2).some((label) => /^(?:Model|模型)$/i.test(label)) &&
+        labels.some((label) => /^(?:View\s+Usage|查看用量)$/i.test(label));
     });
     if (!menu) return;
     installStyles();
@@ -2593,13 +2642,15 @@ window.addEventListener('DOMContentLoaded', () => {
     const empty = element('div', 'agy-model-no-results', 'No matching models');
     empty.hidden = true;
     box.append(input);
-    const header = Array.from(menu.querySelectorAll<HTMLElement>('*')).find((node) => !node.children.length && node.textContent?.trim() === 'Model');
+    const header = Array.from(menu.querySelectorAll<HTMLElement>('*')).find((node) => !node.children.length && /^(?:Model|模型)$/i.test(node.textContent?.trim() || ''));
     (header || menu).insertAdjacentElement(header ? 'afterend' : 'afterbegin', box);
     box.after(empty);
     const displays = new Map<HTMLElement, { value: string; priority: string }>();
+    const isUsageAction = (node: HTMLElement) =>
+      node.matches('[data-testid="model-selector-view-usage"]') || /^(?:View\s+Usage|查看用量)$/i.test(node.textContent?.trim() || '');
     const items = () => Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitem"], [role="menuitemradio"], [role="option"], button'))
       .filter((node) => !node.parentElement?.closest('[role="menuitem"], [role="menuitemradio"], [role="option"]') &&
-        !node.closest('.agy-model-search-box') && !/^View\s+Usage/i.test(node.textContent?.trim() || ''));
+        !node.closest('.agy-model-search-box') && !isUsageAction(node));
     const restore = (node: HTMLElement) => {
       const old = displays.get(node);
       if (!old) return;
@@ -2656,7 +2707,7 @@ window.addEventListener('DOMContentLoaded', () => {
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['hidden', 'aria-hidden', 'class', 'style', 'data-state'],
+      attributeFilter: ['hidden', 'aria-hidden', 'class', 'style', 'data-state', 'aria-current'],
     });
     window.addEventListener(
       'pagehide',

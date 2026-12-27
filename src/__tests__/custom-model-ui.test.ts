@@ -520,6 +520,30 @@ describe('custom model settings in the preserved vendor preload', () => {
     expect(f.document.querySelectorAll('#agy-custom-models-section')).toHaveLength(1);
   });
 
+  it('mounts in the split 2.43 Models screen from its active nav item without a legacy heading', async () => {
+    // Mirrors Antigravity 2.43's settings dialog: Models and Usage are separate
+    // screens, inactive panels are hidden, and no legacy heading text remains.
+    const html =
+      '<div role="dialog" aria-label="设置" class="settings-modal-container">' +
+      '<nav data-testid="settings-sidebar">' +
+      '<button type="button" data-testid="settings-nav-item-General">常规</button>' +
+      '<button type="button" data-testid="settings-nav-item-Models" aria-current="page">模型</button>' +
+      '<button type="button" data-testid="settings-nav-item-Usage">用量</button></nav>' +
+      '<div data-testid="settings-main-scroller" class="flex w-full h-full overflow-auto min-h-0"><div class="grow w-full">' +
+      '<div style="display:none"><div class="w-full bg-transparent h-full overflow-y-auto"><div id="general-column" class="p-6 flex flex-col gap-4 w-full max-w-2xl mx-auto"><div><h2>常规</h2></div><div class="flex flex-col gap-8 w-full"></div></div></div></div>' +
+      '<div style="display:block"><div class="w-full bg-transparent h-full overflow-y-auto"><div id="models-column" class="p-6 flex flex-col gap-4 w-full max-w-2xl mx-auto"><div><h2>模型</h2><p>配置模型选择、编排器路由和 API 密钥。</p></div><div class="flex flex-col gap-8 w-full"><div><h3>Orchestrator 设置</h3></div></div></div></div></div>' +
+      '<div style="display:none"><div class="w-full bg-transparent h-full overflow-y-auto"><div id="usage-column" class="p-6 flex flex-col gap-4 w-full max-w-2xl mx-auto"><div><h2>用量</h2></div></div></div></div>' +
+      '</div></div></div>';
+    const f = await fixture(
+      html,
+      [model],
+      'http://127.0.0.1:54321/c/conversation?settingsOpen=true&settingsScreen=Models',
+    );
+    expect(f.document.querySelector('#models-column > #agy-custom-models-section')).toBeTruthy();
+    expect(f.document.querySelector('#general-column #agy-custom-models-section')).toBeNull();
+    expect(f.document.querySelectorAll('#agy-custom-models-section')).toHaveLength(1);
+  });
+
   it('reinjects after the settings pane is replaced at the same URL and ignores unrelated panes', async () => {
     const f = await fixture(
       '<section id="settings"><h2>MCP Servers</h2><div><div><button>Refresh</button></div></div></section>',
@@ -1561,5 +1585,24 @@ describe('Google fleet and native picker search', () => {
     submenu.innerHTML='<span>Model</span><button>Gemini</button><button>View Usage</button>';
     f.document.body.append(submenu); await new Promise(done=>setTimeout(done,250));
     expect(submenu.querySelector('.agy-model-search-input')).toBeNull();
+  });
+  it('injects picker search for the localized 2.43 model menu anchored by its test ids', async () => {
+    const f = await fixture();
+    const menu = f.document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    menu.innerHTML =
+      '<div>模型</div>' +
+      '<button role="menuitem" data-model="orchestrator">Orchestrator Gemini Neon 中</button>' +
+      '<button role="menuitem" data-model="executor">Gemini Helium 中</button>' +
+      '<div role="menuitem" data-testid="model-selector-view-usage">查看用量</div>';
+    f.document.body.append(menu);
+    await vi.waitFor(() => expect(menu.querySelector('.agy-model-search-input')).toBeTruthy());
+    const input = menu.querySelector<HTMLInputElement>('.agy-model-search-input')!;
+    input.value = '查看用量';
+    input.dispatchEvent(new f.dom.window.Event('input'));
+    expect(menu.querySelector<HTMLElement>('[data-model="orchestrator"]')?.style.display).toBe('none');
+    expect(menu.querySelector<HTMLElement>('[data-testid="model-selector-view-usage"]')?.style.display).not.toBe('none');
+    expect(menu.querySelector<HTMLElement>('.agy-model-no-results')?.hidden).toBe(false);
   });
 });
